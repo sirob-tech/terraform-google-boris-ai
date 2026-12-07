@@ -17,10 +17,14 @@ B.O.R.I.S which org, project, and service account to use.
 In your organization:
 
 - A **WIF pool + AWS provider** trusting only the per-customer B.O.R.I.S **vendor
-  AWS account**, pinned to the dedicated `boris-ai-gcp-access` role (account-ID
-  pinning alone would trust every role in that account).
-- A **`boris-reader` service account** and the `roles/iam.workloadIdentityUser`
-  binding that lets the federated identity impersonate it.
+  AWS account**, pinned to two roles in it by exact ARN (account-ID pinning alone
+  would trust every role in that account): the dedicated `boris-ai-gcp-access`
+  role, and your per-tenant role `boris-t-<tenant>`, which B.O.R.I.S signs as when
+  it acts for one of your users. `<tenant>` is the first 12 hex digits of your
+  `customer_id` with the dashes removed — the module derives it, so there is
+  nothing extra to enter.
+- A **`boris-reader` service account** and one `roles/iam.workloadIdentityUser`
+  binding per pinned role, letting that federated identity impersonate it.
 - **Org-level read-only role bindings**: `roles/viewer`, `roles/browser`,
   `roles/iam.securityReviewer`, `roles/cloudasset.viewer`,
   `roles/serviceusage.serviceUsageConsumer`.
@@ -190,10 +194,12 @@ which reads, in full:
 ```
 principal://iam.googleapis.com/projects/<number>/locations/global/
   workloadIdentityPools/boris-aws/subject/
-  arn:aws:sts::<vendor-account>:assumed-role/boris-ai-gcp-access/<session>
+  arn:aws:sts::<vendor-account>:assumed-role/<role>/<session>
 ```
 
-That trailing `<session>` is a per-conversation identifier. To pull every read
+`<role>` is `boris-ai-gcp-access` or your `boris-t-<tenant>` role. That trailing
+`<session>` is a per-conversation identifier; under the tenant role it names the
+caller B.O.R.I.S verified, such as a user's email. To pull every read
 belonging to one conversation:
 
 ```bash
@@ -601,6 +607,16 @@ What the version numbers mean here:
   reason alone — it grants no new access and removes nothing from the deny
   list. A `~> 1.0` pin will not resolve it, which is deliberate: adopting it is
   a decision, not something a clean CI workspace does on its own.
+
+  **`2.1.0` trusts the per-tenant role `boris-t-<tenant>`** alongside
+  `boris-ai-gcp-access`, and is minor: no input changes, `boris-ai-gcp-access`
+  keeps working exactly as before, and the granted roles and deny list are
+  untouched. It widens *who in the B.O.R.I.S vendor account* may impersonate
+  `boris-reader` by one exactly-pinned role, not *what* `boris-reader` can read.
+  Re-apply to let B.O.R.I.S use per-tenant identities; until you do, it keeps
+  using `boris-ai-gcp-access`. The plan shows a changed `attribute_condition` and
+  one new `google_service_account_iam_member`; the existing binding is moved to
+  a new address, not replaced.
 - **Minor** — new optional inputs, new outputs, additional guardrails.
 - **Patch** — fixes and documentation.
 
@@ -626,6 +642,9 @@ features that relied on the wider set.
   not surface at `apply` or at registration: both succeed, and the credential
   exchange fails later when B.O.R.I.S first tries to use the pool. If you change
   one, tell the B.O.R.I.S team in the same breath.
+- The per-tenant role name `boris-t-<tenant>` is derived from `customer_id`, not
+  an input. A wrong `customer_id` therefore pins a role B.O.R.I.S never signs as,
+  and per-tenant calls fail at the credential exchange the same way.
 - Pool and provider IDs are both constrained by GCP to **4-32 characters** of
   `[a-z0-9-]` with `gcp-` reserved. The module validates length, charset, and the
   reserved prefix at plan time, which catches the common too-short mistake; it does

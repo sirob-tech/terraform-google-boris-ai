@@ -22,42 +22,54 @@ locals {
   # Project NUMBER (not ID) — required for the WIF principalSet member.
   hosting_project_number = var.create_project ? google_project.hosting[0].number : data.google_project.hosting[0].number
 
-  # The assumed-role ARN the dedicated B.O.R.I.S role presents after AWS
-  # strips the session name (standard attribute.aws_role mapping). This is what
-  # the provider's attribute condition and the SA impersonation binding pin.
+  # The assumed-role ARNs the provider trusts, as Google's attribute.aws_role
+  # mapping presents them (session name dropped). attribute_condition and the
+  # impersonation bindings pin exactly these two, never the whole account.
   assumed_role_arn = "arn:aws:sts::${var.vendor_aws_account_id}:assumed-role/${var.gcp_access_role_name}"
+
+  # B.O.R.I.S signs live requests as a per-tenant role, boris-t-<tenant>, where
+  # <tenant> is the first 12 hex of the dash-stripped customer_id. Deriving it
+  # here keeps the exact-ARN pin without a new input for you to look up.
+  tenant_role_name          = "boris-t-${substr(replace(lower(var.customer_id), "-", ""), 0, 12)}"
+  tenant_assumed_role_arn   = "arn:aws:sts::${var.vendor_aws_account_id}:assumed-role/${local.tenant_role_name}"
+  trusted_assumed_role_arns = [local.assumed_role_arn, local.tenant_assumed_role_arn]
+  trusted_role_names        = [var.gcp_access_role_name, local.tenant_role_name]
 
   # CEL mapping applied to the AWS WIF provider. Google's standard
   # attribute.aws_role mapping: the assumed-role ARN normalized to drop the
   # session name, so every session of the role maps to one stable value.
   #
   # This one must keep dropping the session name. It is what attribute_condition
-  # pins and what the impersonation binding's principalSet addresses — fold the
-  # session name in here and both stop matching, which is the failure mode
-  # sirob-tech/infra#237 spent six weeks on.
+  # pins and what the impersonation bindings' principalSets address — fold the
+  # session name in here and every B.O.R.I.S call stops matching.
   aws_role_mapping = "assertion.arn.contains('assumed-role') ? assertion.arn.extract('{account_arn}assumed-role/') + 'assumed-role/' + assertion.arn.extract('assumed-role/{role_name}/') : assertion.arn"
 
   # The subject, by contrast, keeps the session name. google.subject is what
   # lands in your Cloud Audit Logs, so this is the whole of the attribution:
   # without it every read from every conversation is one indistinguishable
   # principal. Nothing keys off the subject — not the condition, not the
-  # binding — so widening it here changes what is logged and nothing else.
+  # bindings — so widening it here changes what is logged and nothing else.
   #
-  # google.subject is capped at 127 bytes. The ARN prefix is
-  # "arn:aws:sts::<12-digit account>:assumed-role/<role>/", so the budget left
-  # for the session name is 127 - 39 - length(role name); with the default
-  # 19-character role that is 69, comfortably above the 64 AWS itself allows.
-  # A role name longer than 24 characters starts eating into it.
+  # google.subject is capped at 127 bytes. "arn:aws:sts::<12 digits>:assumed-role/"
+  # is 39 bytes and a "/" follows the role, so the session name gets
+  # 127 - 40 - length(role name): 68 for boris-ai-gcp-access, 67 for the 20-byte
+  # tenant role — both above the 64 AWS itself allows.
   aws_subject_mapping = "assertion.arn"
 
-  # Session name on its own, so a future condition or log filter can address it
-  # without re-parsing the ARN. Extracted against the pinned role name, which is
-  # exact — the generic "everything after assumed-role/" form would also capture
-  # the role.
-  aws_session_name_mapping = "assertion.arn.contains('assumed-role') ? assertion.arn.extract('assumed-role/${var.gcp_access_role_name}/{session_name}') : ''"
+  # Session name on its own, so a condition or log filter can address it without
+  # re-parsing the ARN. Extracted against each pinned role name, which is exact —
+  # the generic "everything after assumed-role/" form would also capture the role.
+  aws_session_name_mapping = join(" : ", concat(
+    [for r in local.trusted_role_names : "assertion.arn.contains('assumed-role/${r}/') ? assertion.arn.extract('assumed-role/${r}/{session_name}')"],
+    ["''"],
+  ))
 
-  # Federated principal scoped to the dedicated role only (never pool-wide).
-  wif_principal = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.boris.name}/attribute.aws_role/${local.assumed_role_arn}"
+  # One federated principal per trusted role (never pool-wide). principalSet
+  # matches an attribute value exactly, so each role needs its own binding.
+  wif_principals = {
+    gcp_access = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.boris.name}/attribute.aws_role/${local.assumed_role_arn}"
+    tenant     = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.boris.name}/attribute.aws_role/${local.tenant_assumed_role_arn}"
+  }
 
   # Required APIs on the hosting project. STS is required for the WIF token
   # exchange; serviceusage is required to read enabled-API state.
