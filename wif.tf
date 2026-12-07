@@ -1,6 +1,7 @@
 # Workload Identity Federation: a pool + AWS provider trusting the per-customer
-# B.O.R.I.S vendor account, pinned to the dedicated boris-ai-gcp-access role; a
-# read-only service account; and the impersonation binding that ties them.
+# B.O.R.I.S vendor account, pinned to two roles in it (boris-ai-gcp-access and
+# the per-tenant boris-t-<tenant>); a read-only service account; and the
+# impersonation bindings that tie them.
 
 resource "google_iam_workload_identity_pool" "boris" {
   project                   = local.hosting_project_id
@@ -32,8 +33,8 @@ resource "google_iam_workload_identity_pool_provider" "aws" {
   }
 
   # Account-ID pinning alone trusts EVERY role in the vendor account. Restrict
-  # to the dedicated boris-ai-gcp-access role via the normalized aws_role.
-  attribute_condition = "attribute.aws_role == '${local.assumed_role_arn}'"
+  # to the two B.O.R.I.S roles, by exact normalized aws_role.
+  attribute_condition = join(" || ", [for arn in local.trusted_assumed_role_arns : "attribute.aws_role == '${arn}'"])
 }
 
 resource "google_service_account" "boris_reader" {
@@ -48,10 +49,18 @@ resource "google_service_account" "boris_reader" {
   depends_on = [google_project_service.required]
 }
 
-# The glue: let the federated principal (scoped to the dedicated role, never
+# The glue: let each federated principal (scoped to one pinned role, never
 # pool-wide) impersonate boris-reader. Without this the whole WIF chain fails.
+# The gcp_access key keeps the pre-2.1 binding's address via moved below.
 resource "google_service_account_iam_member" "wif_impersonation" {
+  for_each = local.wif_principals
+
   service_account_id = google_service_account.boris_reader.name
   role               = "roles/iam.workloadIdentityUser"
-  member             = local.wif_principal
+  member             = each.value
+}
+
+moved {
+  from = google_service_account_iam_member.wif_impersonation
+  to   = google_service_account_iam_member.wif_impersonation["gcp_access"]
 }
